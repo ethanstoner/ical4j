@@ -14,8 +14,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.MonthDay;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.temporal.Temporal;
@@ -186,9 +188,10 @@ public class ZoneRulesBuilder {
         // historical DST isn't projected forever as a yearly rule.
         //
         // Observances that don't produce a rule (no RRULE, as with a single RDATE or DTSTART; an RRULE
-        // without BYMONTH; or no change in offset) have nothing to expire, so they're left out of the
-        // check. Counting them as "not expired" kept the expired rule alive whenever one sat beside an
-        // RRULE-less observance, which left those zones an hour ahead all or part of every year (#903).
+        // with neither BYMONTH nor a usable BYYEARDAY; or no change in offset) have nothing to expire, so
+        // they're left out of the check. Counting them as "not expired" kept the expired rule alive whenever
+        // one sat beside an RRULE-less observance, which left those zones an hour ahead all or part of every
+        // year (#903).
         Instant now = Instant.now();
         boolean allExpired = observances.stream().filter(ZoneRulesBuilder::producesTransitionRule)
                 .allMatch(obs -> {
@@ -209,15 +212,21 @@ public class ZoneRulesBuilder {
             // ignore invalid rules and no-effect transitions (mirrors buildDSTTransitions)
             if (rrule.isPresent() && producesTransitionRule(observance)) {
                 var recur = rrule.get().getRecur();
-                var recurMonth = java.time.Month.of(recur.getMonthList().get(0).getMonthOfYear());
+                var yearDayStart = yearDayStart(recur);
+                var recurMonth = yearDayStart != null ? yearDayStart.getMonth()
+                        : java.time.Month.of(recur.getMonthList().get(0).getMonthOfYear());
 
                 // derive the transition day. A BYDAY part may carry an ordinal offset (e.g. -1SU) or
                 // a plain weekday (offset 0, in which case BYMONTHDAY pins the day). When neither BYDAY
                 // nor BYMONTHDAY is present (e.g. FREQ=YEARLY;BYMONTH=1), fall back to the DTSTART day
-                // as a fixed-date transition (null day-of-week).
+                // as a fixed-date transition (null day-of-week). BYYEARDAY without BYMONTH
+                // gives the month as well.
                 int dayOfMonth;
                 java.time.DayOfWeek dayOfWeek;
-                if (!recur.getDayList().isEmpty()) {
+                if (yearDayStart != null) {
+                    dayOfMonth = yearDayStart.getDayOfMonth();
+                    dayOfWeek = recur.getDayList().isEmpty() ? null : WeekDay.getDayOfWeek(recur.getDayList().get(0));
+                } else if (!recur.getDayList().isEmpty()) {
                     int ordinal = recur.getDayList().get(0).getOffset();
                     if (ordinal == 0) {
                         dayOfMonth = recur.getMonthDayList().isEmpty()
@@ -263,7 +272,7 @@ public class ZoneRulesBuilder {
 
     /**
      * Decides whether a lone transition rule is half of a yearly cycle whose other half recurs but cannot be
-     * expressed as a rule (such as an RRULE with BYYEARDAY and no BYMONTH): another observance still recurs and
+     * expressed as a rule (such as an RRULE with neither BYMONTH nor BYYEARDAY): another observance still recurs and
      * changes to the offset the rule changes from. The lone rule then approximates the cycle better than no rule.
      */
     private static boolean hasRecurringCounterpart(List<ZoneOffsetTransitionRule> transitionRules,
@@ -306,7 +315,8 @@ public class ZoneRulesBuilder {
 
     /**
      * Decides whether an observance yields a yearly {@link ZoneOffsetTransitionRule} in
-     * {@link #buildTransitionRules}: it needs an RRULE with a BYMONTH, and an actual change of offset.
+     * {@link #buildTransitionRules}: it needs an RRULE with a BYMONTH or a BYYEARDAY that names one
+     * date (see {@link #yearDayStart}), and an actual change of offset.
      * Missing offset properties are treated as "no rule" rather than raising an error here; the rule
      * builder still reports them when it reads the observance.
      *
@@ -317,9 +327,41 @@ public class ZoneRulesBuilder {
         Optional<RRule<?>> rrule = observance.getProperty(Property.RRULE);
         Optional<TzOffsetFrom> offsetFrom = observance.getProperty(Property.TZOFFSETFROM);
         Optional<TzOffsetTo> offsetTo = observance.getProperty(Property.TZOFFSETTO);
-        return rrule.isPresent() && !rrule.get().getRecur().getMonthList().isEmpty()
+        return rrule.isPresent()
+                && (!rrule.get().getRecur().getMonthList().isEmpty() || yearDayStart(rrule.get().getRecur()) != null)
                 && offsetFrom.isPresent() && offsetTo.isPresent()
                 && !offsetFrom.get().getOffset().equals(offsetTo.get().getOffset());
+    }
+
+    /**
+     * Finds the date a BYYEARDAY part without a BYMONTH part stands for: either a single day, or the first of the
+     * seven days that a BYDAY weekday is looked for in. A week that spans two months is written this way, such as
+     * {@code BYYEARDAY=-61,-62,-63,-64,-65,-66,-67;BYDAY=FR} for the first Friday on or after 26 October.
+     *
+     * @param recur the recurrence rule of an observance
+     * @return the month and day, or null if the rule has another form or the date is not the same in leap years
+     */
+    private static @Nullable MonthDay yearDayStart(Recur<?> recur) {
+        final var yearDays = new TreeSet<>(recur.getYearDayList());
+        final var weekDays = recur.getDayList();
+        if (yearDays.isEmpty() || !recur.getMonthList().isEmpty() || !recur.getMonthDayList().isEmpty()
+                || !recur.getWeekNoList().isEmpty()) {
+            return null;
+        }
+        final int first = yearDays.first();
+        final boolean singleDay = weekDays.isEmpty() && yearDays.size() == 1;
+        final boolean weekDayInWeek = weekDays.size() == 1 && weekDays.get(0).getOffset() == 0
+                && yearDays.size() == 7 && yearDays.last() - first == 6;
+        if (!singleDay && !weekDayInWeek) {
+            return null;
+        }
+        final MonthDay commonYear = yearDay(2023, first);
+        return commonYear.equals(yearDay(2024, first)) ? commonYear : null;
+    }
+
+    private static MonthDay yearDay(int year, int day) {
+        return MonthDay.from(day > 0 ? LocalDate.ofYearDay(year, 1).plusDays(day - 1L)
+                : LocalDate.ofYearDay(year + 1, 1).plusDays(day));
     }
 
     /**

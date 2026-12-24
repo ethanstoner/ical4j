@@ -203,15 +203,25 @@ END:DAYLIGHT
     }
 
     def 'a lone rule whose counterpart recurs without a month is still applied'() {
-        // Cairo's STANDARD RRULE uses BYYEARDAY without BYMONTH, which a yearly transition rule cannot express
+        // an RRULE with neither BYMONTH nor BYYEARDAY gives no yearly transition rule
         given:
-        def rules = bundledRules('Africa/Cairo')
-        def jdk = ZoneId.of('Africa/Cairo').rules
-        def summer = Instant.parse('2030-07-15T12:00:00Z')
+        def rules = new ZoneRulesBuilder().vTimeZone(vTimeZone('''
+BEGIN:DAYLIGHT
+DTSTART:20230428T000000
+TZOFFSETFROM:+0200
+TZOFFSETTO:+0300
+RRULE:FREQ=YEARLY;BYMONTH=4;BYDAY=-1FR
+END:DAYLIGHT
+BEGIN:STANDARD
+DTSTART:20231027T000000
+TZOFFSETFROM:+0300
+TZOFFSETTO:+0200
+RRULE:FREQ=YEARLY
+END:STANDARD
+''')).build()
 
         expect:
-        rules.getOffset(summer) == ZoneOffset.ofHours(3)
-        rules.getOffset(summer) == jdk.getOffset(summer)
+        rules.getOffset(Instant.parse('2030-07-15T12:00:00Z')) == ZoneOffset.ofHours(3)
     }
 
     def 'two rules that hand over to each other still give future transitions'() {

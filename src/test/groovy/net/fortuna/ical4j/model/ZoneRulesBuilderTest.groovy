@@ -459,6 +459,70 @@ END:VCALENDAR"""
         '-5SU' | 2032 | LocalDate.of(2032, 2, 1)
     }
 
+    @Unroll
+    def 'Africa/Cairo returns to standard time every year: #instant'() {
+        given: 'a STANDARD observance with BYYEARDAY=-61..-67;BYDAY=FR, a Friday from 26 October to 1 November'
+        def zonerules = new ZoneRulesBuilder()
+                .vTimeZone(timeZoneRegistry.getTimeZone('Africa/Cairo').getVTimeZone()).build()
+
+        expect:
+        zonerules.getOffset(Instant.parse(instant)) == ZoneOffset.of(expectedOffset)
+
+        where:
+        instant                | expectedOffset
+        '2027-10-28T20:59:59Z' | '+03:00'
+        '2027-10-28T21:00:00Z' | '+02:00'
+        // a leap year, with the transition on Friday 27 October
+        '2028-10-26T20:59:59Z' | '+03:00'
+        '2028-10-26T21:00:00Z' | '+02:00'
+        // the transition is on Friday 1 November
+        '2030-10-31T20:59:59Z' | '+03:00'
+        '2030-10-31T21:00:00Z' | '+02:00'
+        '2031-01-15T12:00:00Z' | '+02:00'
+        '2031-07-15T12:00:00Z' | '+03:00'
+    }
+
+    @Unroll
+    def 'BYYEARDAY without BYMONTH gives a transition rule on #expected: #recur'() {
+        given: 'a VTIMEZONE whose STANDARD observance uses the given days of the year'
+        def cal = """BEGIN:VCALENDAR
+BEGIN:VTIMEZONE
+TZID:Test/YearDay
+BEGIN:DAYLIGHT
+DTSTART:20000501T000000
+RRULE:FREQ=YEARLY;BYMONTH=5;BYMONTHDAY=1
+TZOFFSETFROM:+0200
+TZOFFSETTO:+0300
+END:DAYLIGHT
+BEGIN:STANDARD
+DTSTART:20001001T000000
+RRULE:FREQ=YEARLY;$recur
+TZOFFSETFROM:+0300
+TZOFFSETTO:+0200
+END:STANDARD
+END:VTIMEZONE
+END:VCALENDAR"""
+
+        when: 'zone rules are built'
+        def calendar = new CalendarBuilder().build(new StringReader(cal))
+        def zonerules = new ZoneRulesBuilder().vTimeZone(calendar.getComponent('VTIMEZONE').get()).build()
+        def standard = zonerules.transitionRules.find { it.offsetAfter == ZoneOffset.ofHours(2) }
+
+        then: 'the days are read as a date, unless they differ in leap years or are not one day or one week'
+        (standard ? [standard.month.value, standard.dayOfMonthIndicator, standard.dayOfWeek] : null) == expected
+
+        where:
+        recur                                         | expected
+        'BYYEARDAY=-67,-66,-65,-64,-63,-62,-61;BYDAY=FR' | [10, 26, DayOfWeek.FRIDAY]
+        'BYYEARDAY=-92'                               | [10, 1, null]
+        'BYYEARDAY=59'                                | [2, 28, null]
+        'BYYEARDAY=274'                               | null
+        'BYYEARDAY=-307'                              | null
+        'BYYEARDAY=-92,-91'                           | null
+        'BYYEARDAY=-67,-66,-65;BYDAY=FR'              | null
+        'BYYEARDAY=-67,-66,-65,-64,-63,-62,-61;BYDAY=FR,SA' | null
+    }
+
     def 'BYDAY without an ordinal falls back to BYMONTHDAY or DTSTART'() {
         given: 'a VTIMEZONE using a plain weekday (no ordinal) in BYDAY'
         def cal = """BEGIN:VCALENDAR
